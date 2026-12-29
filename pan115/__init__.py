@@ -14,7 +14,7 @@
 - 分享管理（官方开放平台暂未发布分享 API，本包预留接口）
 """
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 from .client import OpenClient
 from .api import Pan115

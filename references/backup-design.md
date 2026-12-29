@@ -58,7 +58,7 @@
 | `jitter_cap_ms` | 1200 | [1000, 1200] | 有效间隔封顶 |
 | `token_bucket_capacity` | **1** | **硬固定 1** | 禁突发 |
 | `page_size` | 200 | 1–1000 | 远端清单分页 |
-| `upload_part_size` | 20 MiB | 正整数 | OSS 分片 |
+| `upload_part_size` | 20 MiB | 正整数 | 兼容保留配置（不再触发分片；统一流式 PutObject，见 P-39） |
 | `timeout_s` | 30 | 正整数 | 单请求超时 |
 
 **单一机制生效**：令牌桶地板与最小间隔地板**取 max 合并为一次等待**，不串联累加
@@ -144,7 +144,7 @@ manifest 作为最后一个成员。同输入两次构建 SHA1 必须相同（`b
 | 阶段 | 域名 | 计入 1 QPS 预算 | 并发 |
 |---|---|---|---|
 | init / 二次校验重发 / get_token / resume / files / mkdir / user info / token 刷新回放 | `proapi.115.com` `/open/` | **是**（`N_api`） | 1 |
-| OSS PutObject / 20 MiB 分片 | 阿里云 OSS | **否** | 2（1–3） |
+| OSS 流式 PutObject | 阿里云 OSS | **否** | `oss_upload_concurrency`（默认 2，范围 1–3） |
 | 本地 SHA1 / tar 构建 | 无网络 | **否** | 2（1–4） |
 
 ## 7. 验收口径索引

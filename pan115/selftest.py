@@ -27,7 +27,7 @@ from .auth import pkce_challenge
 from .client import is_auth_code
 from .config import Config
 from .exceptions import ObjectNotFoundError, UploadError
-from .oss import oss_signature
+from .oss import OssUploader, oss_signature
 from .ratelimit import TokenBucket
 
 FIXTURES = Path(__file__).resolve().parent.parent / "tests" / "fixtures"
@@ -188,6 +188,109 @@ def test_oss_signature():
         date=date1,
     )
     assert sig3 != sig1, "不同密钥签名必须不同"
+
+
+def test_oss_url_and_canonical_vector():
+    import hashlib
+    import hmac
+
+    oss = OssUploader(None)
+    sts = {"endpoint": "oss-cn-shenzhen.aliyuncs.com", "SecurityToken": "tok"}
+    assert oss._url(sts, "fhnfile", "abc123", "uploads") == (
+        "https://fhnfile.oss-cn-shenzhen.aliyuncs.com/abc123?uploads"
+    )
+    sts_https = {"endpoint": "https://oss-cn-shenzhen.aliyuncs.com", "SecurityToken": "tok"}
+    assert oss._url(sts_https, "b1", "k") == "https://b1.oss-cn-shenzhen.aliyuncs.com/k"
+    assert oss._url({"endpoint": "b1.oss-cn-beijing.aliyuncs.com"}, "b1", "k") == (
+        "https://b1.oss-cn-beijing.aliyuncs.com/k"
+    ), "已含 bucket 前缀不得重复拼接"
+
+    date = "Tue, 29 Dec 2026 08:00:00 GMT"
+    # 独立复算 V1 签名：空值子资源须输出 uploads，不能输出 ? 或丢弃
+    expected_s2s = (
+        "POST\n\napplication/xml\n" + date + "\n"
+        "x-oss-security-token:tok\n/bkt/obj?uploads"
+    )
+    expected_sig = __import__("base64").b64encode(
+        hmac.new(b"sk-test", expected_s2s.encode(), hashlib.sha1).digest()
+    ).decode()
+    sig, got_date = oss_signature(
+        "POST", "sk-test", "bkt", "obj",
+        content_type="application/xml", date=date,
+        sub_resources={"uploads": ""}, extra_headers={"x-oss-security-token": "tok"},
+    )
+    assert got_date == date and sig == expected_sig, "空子资源或 Content-Type 入签不符"
+    # partNumber/uploadId 按 key 字典序排序：partNumber 在 uploadId 前
+    qs_sig, _ = oss_signature(
+        "PUT", "sk-test", "bkt", "obj", date=date,
+        sub_resources={"uploadId": "u=1", "partNumber": "2"},
+    )
+    s2s = "PUT\n\n\n" + date + "\n/bkt/obj?partNumber=2&uploadId=u=1"
+    exp2 = __import__("base64").b64encode(
+        hmac.new(b"sk-test", s2s.encode(), hashlib.sha1).digest()
+    ).decode()
+    assert qs_sig == exp2, "子资源排序或 key=value 格式错误"
+
+
+def test_upload_large_uses_streaming_put():
+    """即使 part_size 小于文件大小也不走 115 分片回调，改走带 Content-Length 的流式 PutObject。"""
+    import warnings
+
+    fc = FakeClient()
+    fc.config.upload_part_size = 1024
+    fixture = load_fixture("upload_init.json")["data"]
+    fc._init_response = {"state": 1, "data": fixture | {"status": 1, "bucket": "bkt", "object": "obj1"}}
+    api = UploadAPI(fc)
+    payload = os.urandom(4096)
+    calls = []
+
+    class FakeOSS:
+        def put_object(self, sts, bucket, obj, data, cb, content_type="application/octet-stream", content_length=None):
+            body = data.read() if hasattr(data, "read") else data
+            calls.append((body, content_length))
+            return {"state": True, "file_id": "f1", "pick_code": "pc1"}
+
+        def multipart_upload(self, *a, **kw):
+            raise AssertionError("115 上传不得走 multipart_upload（回调必报 10002）")
+
+    api._oss = FakeOSS()
+    with tempfile.NamedTemporaryFile(delete=False) as tf:
+        tf.write(payload)
+        tmp = tf.name
+    try:
+        with warnings.catch_warnings(record=True) as ws:
+            warnings.simplefilter("always")
+            res = api.upload_file(tmp, "0", part_size=1024)
+        assert res["file_id"] == "f1"
+        assert calls == [(payload, len(payload))], "必须流式传整文件并带 content_length"
+        assert any("10002" in str(w.message) for w in ws), "显式传小 part_size 须告警说明忽略原因"
+    finally:
+        os.unlink(tmp)
+
+
+def test_resolve_msys_git_root():
+    api = FsAPI(None)
+    with tempfile.TemporaryDirectory() as d:
+        git_root = os.path.join(d, "PortableGit")
+        os.makedirs(os.path.join(git_root, "bin"))
+        with open(os.path.join(git_root, "bin", "bash.exe"), "wb") as f:
+            f.write(b"MZ")
+        # Windows 路径字符串形式（与 Git Bash MSYS 改写后的实参一致）
+        assert api.resolve_path(git_root.replace("/", "\\") + "\\") == "0"
+        # 非 Git 安装目录不误判：走正常路径解析
+        other = os.path.join(d, "MyGit")
+        os.makedirs(other)
+        api.folder_info_by_path = lambda p: {"file_id": "777"}
+        assert api.resolve_path(other) == "777"
+        assert api.resolve_path("/") == "0"
+
+
+def test_callback_nested_data_lifted():
+    resp = FakeResponse(200, {"state": True, "code": 0, "message": "",
+                              "data": {"pick_code": "pc-9", "file_id": "fid-9", "sha1": "ABC"}})
+    out = OssUploader._parse_callback_result(resp)
+    assert out["pick_code"] == "pc-9" and out["file_id"] == "fid-9"
+    assert out["state"] is True and out["data"]["file_id"] == "fid-9"
 
 
 def test_upload_fast_pass():
@@ -525,6 +628,10 @@ def run_all(verbose: bool = True) -> bool:
         ("回收站列表规范化", test_rb_list_parsing),
         ("上传回调字段归一", test_normalize_callback),
         ("OSS 签名确定性与结构", test_oss_signature),
+        ("OSS 三级域名与空子资源签名向量", test_oss_url_and_canonical_vector),
+        ("大文件默认流式PutObject不走分片", test_upload_large_uses_streaming_put),
+        ("回调嵌套data的file_id/pick_code提升", test_callback_nested_data_lifted),
+        ("Git Bash MSYS根路径还原", test_resolve_msys_git_root),
         ("上传流程: 秒传路径", test_upload_fast_pass),
         ("上传流程: 二次校验路径", test_upload_sign_check),
         ("SHA1 区间计算", test_sha1_range),

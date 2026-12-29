@@ -12,6 +12,7 @@ import random
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -715,6 +716,209 @@ def test_reporter_schema():
         assert len(EVENTS) == 8
 
 
+# ----------------------------------------------------------------------
+# 执行经验沉淀：离线断言（只写临时目录，不触网、不写真实账号状态）
+# ----------------------------------------------------------------------
+@contextmanager
+def _xp_env():
+    """把经验台账与技能根重定向到临时目录，避免自检污染真实技能与用户目录。"""
+    d = Path(tempfile.mkdtemp(prefix="pan115-xp-"))
+    (d / "skill" / "references").mkdir(parents=True)
+    keys = ("PAN115_EXPERIENCE_DIR", "PAN115_SKILL_ROOT")
+    saved = {k: os.environ.get(k) for k in keys}
+    os.environ["PAN115_EXPERIENCE_DIR"] = str(d / "store")
+    os.environ["PAN115_SKILL_ROOT"] = str(d / "skill")
+    try:
+        yield d
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+
+def _xp_record(run_id: str, errors: List[str], source: str = "Videos") -> Dict[str, Any]:
+    return {
+        "run_id": run_id, "started_at": "2026-11-08T18:07:41+08:00",
+        "result": "partial", "exit_code": 1,
+        "sources": [{
+            "source": source, "status": "success", "state_committed": True,
+            "errors": [{"rel": f"f{i}.txt", "error": e} for i, e in enumerate(errors)],
+        }],
+    }
+
+
+E_702 = "UploadError: 二次校验缺少 sign_check：{'status': 8, 'code': 702}"
+E_OSS = "UploadError: OSS PutObject 失败 [SecondLevelDomainForbidden]"
+E_SIG = "UploadError: OSS InitiateMultipartUpload 失败 [SignatureDoesNotMatch]"
+
+
+def test_experience_classify_and_dedup():
+    from . import experience as ex
+    r1 = _xp_record("r-1", [E_702, E_OSS, E_SIG], "Videos")
+    r2 = _xp_record("r-2", [E_702, E_OSS, E_SIG], "Desktop")
+    g1, _ = ex.extract_failures(r1, origin="snapshot-backup")
+    g2, _ = ex.extract_failures(r2, origin="snapshot-backup")
+    keys = {g["pattern_key"] for g in g1.values()}
+    assert {"K-01", "K-02", "K-03"}.issubset(keys), keys
+    # 同一问题出现在不同源：指纹集合必须一致（不因源名产生重复条目）
+    assert {g["fingerprint"] for g in g1.values()} == {g["fingerprint"] for g in g2.values()}
+    assert ex.fingerprint(ex.normalize_error(E_702)) == \
+           ex.fingerprint(ex.normalize_error(E_702 + "  "))
+    for g in g1.values():
+        assert g["count"] >= 1 and g["items"] and g["sources"] == ["Videos"]
+
+
+def test_experience_append_only_and_idempotent():
+    with _xp_env():
+        from . import experience as ex
+        d1 = ex.distill_records([_xp_record("r-1", [E_702, E_OSS])],
+                                origin="snapshot-backup")
+        assert d1["new_experiences"] == 2 and d1["new_occurrences"] == 2
+        p = ex.paths()
+        before = {k: p[k].read_bytes() for k in ("ledger", "occurrences", "mirror")}
+        d2 = ex.distill_records([_xp_record("r-1", [E_702, E_OSS])],
+                                origin="snapshot-backup")
+        assert d2["new_experiences"] == 0 and d2["new_occurrences"] == 0
+        for k, raw in before.items():
+            assert p[k].read_bytes().startswith(raw), f"{k} 旧行被改写/截断"
+        required = ("id", "fingerprint", "failed_item", "failed_items_sample",
+                    "error_message", "error_signature", "cause", "cause_status",
+                    "solution", "solution_verified", "verification", "scope",
+                    "refs", "action", "evidence", "first_run_id", "first_seen_at")
+        for e in ex.load_entries(p):
+            for k in required:
+                assert k in e, f"缺字段 {k}"
+            assert "occurrence_count" not in e, "计数不得回写旧条目"
+        assert ex.verify()["ok"], ex.verify()["issues"]
+
+
+def test_experience_incremental_accumulation():
+    with _xp_env():
+        from . import experience as ex
+        ex.distill_records([_xp_record("r-1", [E_702])], origin="snapshot-backup")
+        p = ex.paths()
+        ledger_before = p["ledger"].read_bytes()
+        d2 = ex.distill_records([_xp_record("r-2", [E_702, E_OSS])],
+                                origin="snapshot-backup")
+        assert d2["new_experiences"] == 1 and d2["new_occurrences"] == 2
+        assert p["ledger"].read_bytes().startswith(ledger_before)
+        assert len(ex.load_entries(p)) == 2 and len(ex.load_occurrences(p)) == 3
+        b = ex.brief(origin="snapshot-backup")
+        hit = [a for a in b["advisories"] if a["category"] == "上传"]
+        assert hit and hit[0]["occurrences"] == 2, b["advisories"]
+        assert b["total_experiences"] == 2
+        assert ex.verify()["ok"]
+
+
+def test_experience_self_heal_both_directions():
+    with _xp_env():
+        from . import experience as ex
+        ex.distill_records([_xp_record("r-1", [E_702])], origin="snapshot-backup")
+        p = ex.paths()
+        ledger_raw, occ_raw = p["ledger"].read_bytes(), p["occurrences"].read_bytes()
+        mirror_raw = p["mirror"].read_bytes()
+        # A：规范化台账被清空，技能镜像仍在 -> 从镜像补回且编号不重号
+        p["ledger"].write_text("", encoding="utf-8")
+        p["occurrences"].write_text("", encoding="utf-8")
+        d = ex.distill_records([_xp_record("r-2", [E_702])], origin="snapshot-backup")
+        assert d["healed_from_skill"] >= 2
+        assert p["ledger"].read_bytes().startswith(ledger_raw)
+        assert p["occurrences"].read_bytes().startswith(occ_raw)
+        assert ex.verify()["ok"], ex.verify()["issues"]
+        # B：技能镜像被旧包替换（截断） -> 只追加补齐，旧行一字不改
+        p["mirror"].write_text(mirror_raw.decode("utf-8").splitlines()[0] + "\n",
+                               encoding="utf-8")
+        ex.distill_records([_xp_record("r-3", [E_702])], origin="snapshot-backup")
+        restored = p["mirror"].read_text(encoding="utf-8")
+        for line in mirror_raw.decode("utf-8").splitlines():
+            assert line in restored
+        assert ex.verify()["ok"], ex.verify()["issues"]
+        # C：从分发包新装（规范化台账空、镜像已有历史）-> 可自动恢复，不误报失败
+        p["ledger"].write_text("", encoding="utf-8")
+        p["occurrences"].write_text("", encoding="utf-8")
+        fresh = ex.verify()
+        assert fresh["ok"] and fresh["notes"], fresh
+
+
+def test_experience_brief_scope_and_verify():
+    with _xp_env():
+        from . import experience as ex
+        ex.distill_records([
+            _xp_record("r-1", [E_702]),
+            _xp_record("r-2", ["syncResult=cancelled，FFS 首次定时执行"]),
+            _xp_record("r-3", ["RuntimeError: synthetic-unclassified-fault-xyz"]),
+        ], origin="snapshot-backup")
+        b = ex.brief(origin="snapshot-backup")
+        assert b["advisories_total"] >= 2
+        assert all(a["id"] for a in b["advisories"])
+        assert any(not a["solution_verified"] for a in b["advisories"])
+        assert all("FFS" not in str(a["title"]) for a in b["advisories"]), \
+            "已停用前链路不应出现在当前适用提示中"
+        assert ex.verify()["ok"]
+        # 人为注入重复沉淀 -> verify 必须报错（只追加不变量被破坏）
+        p = ex.paths()
+        row = json.loads(p["occurrences"].read_text(encoding="utf-8").splitlines()[0])
+        with open(p["occurrences"], "a", encoding="utf-8") as f:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+        assert not ex.verify()["ok"], "重复 (run_id, fingerprint) 未被检测"
+
+
+def test_experience_skill_view_and_failure_isolation():
+    with _xp_env():
+        from . import cli as bcli
+        from . import experience as ex
+        ex.distill_records([_xp_record("r-1", [E_702, E_SIG])],
+                           origin="snapshot-backup")
+        view = ex.paths()["view"].read_text(encoding="utf-8")
+        for label in ("失败项", "错误信息", "原因判断", "已验证的解决方案",
+                      "适用范围", "验证状态", "追溯", "复用动作", "检索索引",
+                      "只增不改", "不覆盖历史"):
+            assert label in view, label
+        assert "E-0001" in view and "E-0002" in view
+        # 经验模块异常必须被吞掉，不改变 backup run 的任何行为
+        original = ex.preflight
+        ex.preflight = lambda **kw: (_ for _ in ()).throw(RuntimeError("boom"))
+        try:
+            settings = type("S", (), {"last_run_path": Path("/no/such/last_run.json")})()
+            assert bcli._experience_preflight(settings) == {}
+        finally:
+            ex.preflight = original
+
+
+def test_experience_interrupted_runs():
+    with _xp_env() as d:
+        from . import experience as ex
+        state = d / "state"
+        (state / "details").mkdir(parents=True)
+        (state / "runs.jsonl").write_text(
+            json.dumps(_xp_record("done-1", [E_702]), ensure_ascii=False) + "\n",
+            encoding="utf-8")
+        # 中断轮次：未写回摘要，失败明细只存在于 details/
+        (state / "details" / "broken-1.jsonl").write_text(
+            "\n".join(json.dumps({"run_id": "broken-1", "source": "Documents",
+                                  "rel": f"x{i}.db", "result": "failed", "error": E_SIG},
+                                 ensure_ascii=False) for i in range(2)) + "\n",
+            encoding="utf-8")
+        d1 = ex.distill_from_snapshot_state(state, origin="snapshot-backup")
+        assert d1["new_experiences"] >= 2, d1
+        occs = ex.load_occurrences()
+        broken = [o for o in occs if o["run_id"] == "broken-1"]
+        assert broken and all(o["context"].get("incomplete_run") == 1 for o in broken)
+        assert any((e.get("evidence") or {}).get("completeness") == "interrupted_run"
+                   for e in ex.load_entries()), "中断轮次须显式标注完整性"
+        # run.lock 指向的存活轮次不得被提前消化
+        (state / "details" / "live-1.jsonl").write_text(
+            json.dumps({"run_id": "live-1", "source": "Desktop", "rel": "y.db",
+                        "result": "failed", "error": E_OSS}, ensure_ascii=False) + "\n",
+            encoding="utf-8")
+        (state / "run.lock").write_text(json.dumps({"run_id": "live-1"}), encoding="utf-8")
+        ex.distill_from_snapshot_state(state, origin="snapshot-backup")
+        assert not any(o["run_id"] == "live-1" for o in ex.load_occurrences())
+        assert ex.verify()["ok"], ex.verify()["issues"]
+
+
 def run_all(verbose: bool = True) -> bool:
     global _verbose
     _verbose = verbose
@@ -746,10 +950,33 @@ def run_all(verbose: bool = True) -> bool:
         ("D7：授权失效=2 不冒泡成熔断=3", test_d7_exit_codes_not_swallowed),
         ("RAMP 观察窗累计后升回 RUNNING", test_governor_ramp_can_return_to_running),
         ("摘要：8 事件名 / last_run.json 双套字段", test_reporter_schema),
+        ("经验：失败项分类 / 同源问题跨源去重", test_experience_classify_and_dedup),
+        ("经验：只追加 / 幂等 / 字段完整", test_experience_append_only_and_idempotent),
+        ("经验：增量累积且不改写旧条目", test_experience_incremental_accumulation),
+        ("经验：台账与技能镜像双向自愈", test_experience_self_heal_both_directions),
+        ("经验：适用范围过滤 / 一致性校验", test_experience_brief_scope_and_verify),
+        ("经验：技能视图六要素 / 异常不影响备份", test_experience_skill_view_and_failure_isolation),
+        ("经验：中断轮次补漏 / 存活轮次跳过", test_experience_interrupted_runs),
     ]
     _results.clear()
-    for name, fn in checks:
-        check(name, fn)
+    # 自检期间把经验台账与技能根重定向到临时目录：
+    # 既隔离新增断言，也保证 cmd_run 的 preflight 不写真实技能与用户目录。
+    env_keys = ("PAN115_EXPERIENCE_DIR", "PAN115_SKILL_ROOT")
+    saved_env = {k: os.environ.get(k) for k in env_keys}
+    with tempfile.TemporaryDirectory(prefix="pan115-xp-selftest-") as td:
+        xp_dir = Path(td)
+        (xp_dir / "skill" / "references").mkdir(parents=True)
+        os.environ["PAN115_EXPERIENCE_DIR"] = str(xp_dir / "store")
+        os.environ["PAN115_SKILL_ROOT"] = str(xp_dir / "skill")
+        try:
+            for name, fn in checks:
+                check(name, fn)
+        finally:
+            for k, v in saved_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
     failed = [r for r in _results if not r[1]]
     if verbose:
         print(f"\n结果: {len(checks) - len(failed)}/{len(checks)} 通过")

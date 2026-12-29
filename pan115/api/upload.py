@@ -8,10 +8,12 @@
                              SHA1 作为 sign_val，携带 sign_key 重新 init；status=2 即秒传
      - 其他（如 status=1） -> 需要真实上传
   3. GET /open/upload/get_token 获取阿里云 OSS STS 临时凭证。
-  4. 用 STS 凭证直传 OSS（PutObject 或分片），携带 init 返回的 callback / callback_var，
+  4. 用 STS 凭证流式 PutObject 直传 OSS，携带 init 返回的 callback / callback_var，
      OSS 落盘完成后回调 115 服务端完成入库，回调结果作为最终响应返回。
+     注意：115 的 OSS 分片回调（CompleteMultipartUpload）实测必报 code=10002
+     「校验文件失败」，因此不使用 OSS 分片做 115 入库上传。
   5. 断点续传：POST /open/upload/resume 查询已上传对象信息（bucket/object/callback），
-     配合分片续传实现断点恢复。
+     再以 PutObject 重传整个文件（PutObject 不支持字节级断点续传）。
 
 文档: https://www.yuque.com/115yun/open/xb89onhdxsfpwsyc  (上传流程)
       https://www.yuque.com/115yun/open/kzacvzl0g7aiyyn4  (获取上传凭证)
@@ -159,21 +161,29 @@ class UploadAPI:
         part_size: int = None,
         progress: Optional[Callable[[int, int], None]] = None,
     ) -> Dict[str, Any]:
-        """上传本地文件（自动秒传 / 二次校验 / 直传）。
+        """上传本地文件（自动秒传 / 二次校验 / 流式 PutObject 直传）。
 
         :param local_path: 本地文件路径
         :param target_cid: 目标目录 ID（根目录 0）
-        :param part_size: 分片大小，默认取配置 upload_part_size（20MB）
+        :param part_size: 已废弃，仅为兼容旧调用保留。115 分片回调必报 code=10002，
+                          传入且小于文件大小时发 UserWarning 并改用流式 PutObject。
         :param progress: 进度回调 progress(uploaded_bytes, total_bytes)
         :return: 115 回调入库结果（含 pick_code/file_id/file_name 等）；
                  秒传时返回 init 结果并带 fast_upload=True
         """
+        import warnings
+
         local_path = os.path.abspath(local_path)
         if not os.path.isfile(local_path):
             raise UploadError(f"本地文件不存在: {local_path}")
 
         file_name = os.path.basename(local_path)
-        part_size = part_size or self.client.config.upload_part_size
+        if part_size and part_size < os.path.getsize(local_path):
+            warnings.warn(
+                "115 OSS 分片回调不支持入库(code=10002 校验文件失败)，"
+                "已改用流式 PutObject 上传，part-size 参数忽略。",
+                UserWarning,
+            )
 
         # 1. 哈希
         hashes = hash_file_smart(local_path)
@@ -217,17 +227,17 @@ class UploadAPI:
         if not bucket or not object_key:
             raise UploadError(f"init 响应缺少 bucket/object: {init}")
 
-        sts = self.get_token()
-        if file_size <= part_size:
-            with open(local_path, "rb") as f:
-                data = f.read()
-            if progress:
-                progress(file_size, file_size)
-            result = self._oss.put_object(sts, bucket, object_key, data, callback)
-        else:
-            result = self._oss.multipart_upload(
-                sts, bucket, object_key, local_path, callback, part_size, progress=progress
+        if file_size > 5 * 1024 ** 3:
+            raise UploadError(
+                f"文件超过 OSS PutObject 5 GiB 上限({file_size} B)；115 分片回调不可用，无法直传入库"
             )
+        sts = self.get_token()
+        with open(local_path, "rb") as f:
+            result = self._oss.put_object(
+                sts, bucket, object_key, f, callback, content_length=file_size
+            )
+        if progress:
+            progress(file_size, file_size)
 
         # 校验回调结果
         if isinstance(result, dict) and result.get("state") in (False, 0, "0"):
@@ -242,11 +252,10 @@ class UploadAPI:
         part_size: int = None,
         progress=None,
     ) -> Dict[str, Any]:
-        """断点续传：先 upload_resume 查询既有对象，再走直传流程完成剩余分片。
+        """续传入口：先 upload_resume 查询既有对象，再流式 PutObject 整文件重传。
 
-        说明：resume 返回 bucket/object/callback 后，重新走 OSS 分片上传；
-        OSS 侧同一对象的分片上传需重新 initiate（115 服务端以 SHA1 去重，
-        重复上传的分片与秒传一样会被幂等处理）。
+        说明：PutObject 不支持字节级断点续传，且 OSS 分片回调在 115 侧必报
+        code=10002，故不复用 multipart；part_size 参数仅为兼容签名保留。
         """
         hashes = hash_file_smart(local_path)
         resume = self.upload_resume(
@@ -265,11 +274,14 @@ class UploadAPI:
             "callback_var": callback_field.get("callback_var", ""),
         }
         sts = self.get_token()
-        part_size = part_size or self.client.config.upload_part_size
-        result = self._oss.multipart_upload(
-            sts, str(resume["bucket"]), str(resume["object"]),
-            os.path.abspath(local_path), callback, part_size, progress=progress,
-        )
+        local_path = os.path.abspath(local_path)
+        with open(local_path, "rb") as f:
+            result = self._oss.put_object(
+                sts, str(resume["bucket"]), str(resume["object"]),
+                f, callback, content_length=hashes["file_size"],
+            )
+        if progress:
+            progress(hashes["file_size"], hashes["file_size"])
         if isinstance(result, dict) and result.get("state") in (False, 0, "0"):
             raise UploadError(f"续传回调失败: {result}")
         return result

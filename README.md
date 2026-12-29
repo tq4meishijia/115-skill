@@ -16,10 +16,10 @@
 │   ├── ratelimit.py           # 令牌桶客户端限速
 │   ├── oss.py                 # 阿里云 OSS V1 签名 + 直传(PutObject/分片/回调/STS过期重试)
 │   ├── exceptions.py          # 异常体系
-│   ├── selftest.py            # 20 项离线自检（无凭据无网络可跑）
+│   ├── selftest.py            # 24 项离线自检（无凭据无网络可跑）
 │   ├── cli.py / __main__.py   # 命令行工具
 │   ├── backup/                # 定时自动备份（配置驱动、单向只增、<=1 QPS）
-│   │   └── settings / pacing / state / planner / remote_index / governor / uploader / reporter / selftest / cli
+│   │   └── settings / pacing / state / planner / remote_index / governor / uploader / reporter / selftest / cli / experience
 │   └── api/
 │       ├── user.py  fs.py  upload.py  download.py
 │       ├── recycle.py  video.py  offline.py  share.py(预留)
@@ -35,7 +35,7 @@
 
 ```bash
 pip install -r requirements.txt
-python -m pan115 selftest        # 离线自检，应 20/20 通过
+python -m pan115 selftest        # 离线自检，应 24/24 通过
 ```
 
 ### WorkBuddy Skill 分发包
@@ -45,8 +45,8 @@ python -m pan115 selftest        # 离线自检，应 20/20 通过
 | 路径 | 用途 |
 |---|---|
 | `SKILL.md` | 技能定义与操作纪律（含二维码必须经 WorkBuddy 内置图片浏览器展示、禁用系统查看器等约束；含定时自动备份章节） |
-| `references/*.md` | `api-map.md` 功能 ↔ API 对照；`backup-design.md` / `backup-throttle.md` / `backup-scheduling.md` 备份设计与调度说明 |
-| `dist/pan115.zip` | 可直接安装的分发包（42 条目，约 121KB），布局 `pan115/SKILL.md` + `pan115/references/*` + `pan115/scripts/**`（含 `backup/` 子包） |
+| `references/*.md` | `api-map.md` 功能 ↔ API 对照；`backup-design.md` / `backup-throttle.md` / `backup-scheduling.md` 备份设计与调度说明；`backup-troubleshooting.md` 故障档案（P-01…P-41）；`backup-experience-guide.md` 经验沉淀说明 |
+| `dist/pan115.zip` | 可直接安装的分发包（47 条目，约 185KB），布局 `pan115/SKILL.md` + `pan115/references/*` + `pan115/scripts/**`（含 `backup/` 子包） |
 
 安装方式：解压 zip，把 `pan115/` 目录放到 `~/.workbuddy/skills/` 下即可；首次授权见下文 `auth quicklogin`。
 
@@ -127,7 +127,7 @@ python -m pan115 auth openlist-renew    # 纯程序化刷新（后续长期使�
 python -m pan115 -v <命令>                    # -v 打印每次请求的端点/参数/重试明细
 
 python -m pan115 user info                    # 账号与容量
-python -m pan115 ls /                         # 列目录（也支持目录ID；--type 4 视频、--order file_size --desc）
+python -m pan115 ls /                         # 列根目录（也支持 ls / ls 0 / ls //；Git Bash 下 / 被 MSYS 改写时会自动还原）
 python -m pan115 search 电影 --type 4         # 全盘搜索
 python -m pan115 info /资源片                 # 文件(夹)详情
 python -m pan115 mkdir 新目录 -p /            # 新建文件夹
@@ -137,7 +137,7 @@ python -m pan115 rename 311001 新名字         # 重命名
 python -m pan115 star 311001 1                # 加/取消星标
 python -m pan115 rm 311001 --parent / --yes   # 删除（进回收站，可还原）
 
-python -m pan115 upload ./a.mkv -t /电影      # 上传（自动秒传/二次校验/分片+进度条）
+python -m pan115 upload ./a.mkv -t /电影      # 上传（自动秒传/二次校验/流式 PutObject 直传+进度条；不使用 OSS 分片）
 python -m pan115 download ab12cd34 -o ./a.mkv # 下载（提取码在 ls 里；断点续传）
 python -m pan115 downurl ab12cd34             # 只取直链
 
@@ -159,10 +159,15 @@ python -m pan115 share                        # 分享管理：官方 API 未开
 
 # 定时自动备份（配置驱动，单向只增，绝不删云端文件）
 python -m pan115 backup doctor                # 离线体检：依赖/配置/凭据/红线（不触网）
-python -m pan115 backup selftest              # 备份能力离线自检，应 25/25 通过
+python -m pan115 backup selftest              # 备份能力离线自检，应 32/32 通过
 python -m pan115 backup status                # 查看上次运行摘要（不产生 API 请求）
 python -m pan115 backup run                   # 执行一次备份（建议由应用内定时任务触发）
+python -m pan115 backup experience list       # 查看自动沉淀的备份执行经验
+python -m pan115 backup experience brief      # 查看本轮适用的已验证经验提示
+python -m pan115 backup experience verify     # 校验经验台账只追加不变量
 ```
+
+> **上传铁律（v1.1.0 起）**：115 回调模板含 `sha1=${sha1}`，而 OSS 分片合并对象不返回整文件 SHA1，CompleteMultipartUpload 回调必报 `code=10002 校验文件失败`。因此所有入库上传统一使用**带 Content-Length 的流式 PutObject**（文件流直传，不整读内存，单文件上限 5 GiB）。`--part-size` 仅为兼容保留，传小于文件大小的值会告警并忽略。
 
 > 备份硬约束：`api_max_qps ≤ 1.0`、并发 1、最小请求间隔 1100 ms，越界直接报错退出；调度配置见 `references/backup-scheduling.md`。
 
@@ -212,8 +217,8 @@ python -m pan115 backup run                   # 执行一次备份（建议由�
 |---|---|---|---|
 | ① 上传初始化/秒传判定 | POST | `/open/upload/init` | file_name、file_size、target=U_1_<目录ID>、fileid(整文件SHA1大写)、preid(前128KB SHA1大写)；status=2 秒传成功；6/7/8 需二次校验（按 sign_check="start-end" 区间 SHA1 计算 sign_val 携 sign_key 重新 init）；其他需真实上传 |
 | ② 获取上传凭证 | GET | `/open/upload/get_token` | 返回 OSS STS 临时凭证（endpoint/AccessKeyId/AccessKeySecret/SecurityToken） |
-| ③ OSS 直传 | PUT/POST | 阿里云 OSS | 小文件 PutObject，大文件 InitiateMultipartUpload→UploadPart→CompleteMultipartUpload；携带 init 返回的 callback/callback_var（base64 后放 x-oss-callback* 头）；OSS 完成后回调 115 入库，回调结果即最终响应；STS 过期(403 SecurityTokenExpired)自动重取凭证续传 |
-| ④ 断点续传查询 | POST | `/open/upload/resume` | file_size、target、fileid、pick_code；返回既有对象 bucket/object/callback 用于续传 |
+| ③ OSS 直传 | PUT | 阿里云 OSS | 统一流式 PutObject（带 Content-Length；115 分片回调必报 10002 故不使用 OSS 分片）；三级域名 `https://{bucket}.{endpoint}/{object}`；callback/callback_var（base64 后放 x-oss-callback* 头）；回调 JSON 嵌套 data 的 file_id/pick_code 自动提升至顶层；STS 过期(403 SecurityTokenExpired)自动重取凭证重试 |
+| ④ 断点续传查询 | POST | `/open/upload/resume` | file_size、target、fileid、pick_code；返回既有对象 bucket/object/callback 后以 PutObject 整文件重传 |
 
 ### 5. 回收站（`api/recycle.py`）
 
@@ -280,7 +285,7 @@ python -m pan115 backup run                   # 执行一次备份（建议由�
 ### 限速与合规
 
 - 客户端内置**令牌桶限速**（默认 2 请求/秒，`config.rate_limit` 或 `PAN115_RATE_LIMIT` 可调）——开放平台对 API 有限流策略（协议 5.10 条），客户端主动限速避免触发风控；
-- 上传分片重试时**保留 UploadId**，仅当 STS 过期才重取凭证；
+- 上传直传为流式 PutObject，STS 过期时重取凭证并从文件头重传；
 - 下载直链与 UA 绑定：`downurl` 与实际下载使用同一 User-Agent，并支持 Range 断点续传；
 - 凭据文件原子写入 + POSIX 0600 权限；refresh_token 轮换后立即整体落盘。
 
@@ -299,7 +304,7 @@ pan.fs.mkdir("0", "备份")
 pan.fs.rename("311001", "新名字")
 pan.fs.move("311001,311002", "312000")
 pan.fs.search("年报", type_="1")             # 搜文档
-pan.upload.upload_file("big.iso", "0")       # 秒传/二次校验/分片自动处理
+pan.upload.upload_file("big.iso", "0")       # 秒传/二次校验/流式 PutObject 直传（上限 5 GiB）
 pan.download.download("ab12cd34", "./out.iso")
 pan.recycle.list(); pan.recycle.revert("311001")
 pan.video.play_url("ab12cd34")
@@ -315,8 +320,8 @@ pan.find_pick_code("sample.mkv")             # 文件名 -> 提取码
 ## 六、测试与质量
 
 ```bash
-python -m pan115 selftest            # 20 项离线自检（推荐 CI 使用）
-python -m pan115 backup selftest     # 备份能力 25 项离线自检（含故障注入）
+python -m pan115 selftest            # 24 项离线自检（推荐 CI 使用）
+python -m pan115 backup selftest     # 备份能力 32 项离线自检（含故障注入与经验沉淀）
 pytest tests/ -v                     # pytest 入口，同一套用例
 ```
 

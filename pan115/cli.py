@@ -737,6 +737,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--type", default="", help="分类:1文档 2图片 3音乐 4视频 5压缩包 6应用")
     p.add_argument("--suffix", default="")
     p.add_argument("--star", action="store_true", help="仅星标")
+    p.add_argument("--tree", action="store_true", help="分页拉取全部条目(不截断)")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_ls)
 
@@ -791,10 +792,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_rm)
 
     # ---- 上传/下载 ----
-    p = sub.add_parser("upload", help="上传文件(自动秒传/二次校验/分片)", epilog="API: POST /open/upload/init; GET /open/upload/get_token; OSS 直传; POST /open/upload/resume")
+    p = sub.add_parser("upload", help="上传文件(自动秒传/二次校验/流式PutObject)", epilog="API: POST /open/upload/init; GET /open/upload/get_token; OSS 流式 PutObject 直传")
     p.add_argument("files", nargs="+", help="本地文件路径")
     p.add_argument("-t", "--target", default="0", help="目标目录ID或路径")
-    p.add_argument("--part-size", type=int, default=None, help="分片大小(字节)")
+    p.add_argument("--part-size", type=int, default=None, help="已废弃兼容参数(115分片回调不可用，忽略并走流式PutObject)")
     p.set_defaults(func=cmd_upload)
 
     p = sub.add_parser("download", help="下载文件(断点续传)", epilog="API: POST proapi.115.com/open/ufile/downurl + 直链 GET")
@@ -889,6 +890,17 @@ def build_parser() -> argparse.ArgumentParser:
     p1.set_defaults(func=cmd_backup)
     p1 = psub.add_parser("selftest", help="备份能力离线自检(不需要凭据与网络)")
     p1.add_argument("--quiet", action="store_true")
+    p1.set_defaults(func=cmd_backup)
+    p1 = psub.add_parser("experience", help="执行经验台账(list/show/brief/distill/verify,离线只读或只追加)")
+    p1.add_argument("xp_action", nargs="?", default="list",
+                    choices=["list", "show", "brief", "distill", "verify"])
+    p1.add_argument("--id", dest="xp_id", default="", help="show 指定的经验编号 E-xxxx")
+    p1.add_argument("--config", default="")
+    p1.add_argument("--state-dir", default="", help="distill 时读取独立快照入口的 state 目录")
+    p1.add_argument("--store-dir", default="", help="覆盖经验台账目录")
+    p1.add_argument("--skill-root", default="", help="覆盖技能根目录")
+    p1.add_argument("--origin", default="", help="brief 按来源实现过滤")
+    p1.add_argument("--limit", type=int, default=20)
     p1.set_defaults(func=cmd_backup)
 
     # ---- 配置/自检 ----

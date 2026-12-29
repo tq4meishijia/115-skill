@@ -48,7 +48,10 @@ def oss_signature(
     )
     canon_res = f"/{bucket}/{object_key}"
     if sub_resources:
-        qs = "&".join(f"{k}={v}" for k, v in sorted(sub_resources.items()) if v)
+        qs = "&".join(
+            k if v == "" else f"{k}={v}"
+            for k, v in sorted(sub_resources.items())
+        )
         canon_res += "?" + qs
     string_to_sign = f"{verb.upper()}\n\n{content_type}\n{date}\n{canon_headers}{canon_res}"
     digest = hmac.new(
@@ -77,10 +80,16 @@ class OssUploader:
 
     # ------------------------------------------------------------------
     def _url(self, sts: Dict[str, Any], bucket: str, object_key: str, query: str = "") -> str:
+        from urllib.parse import urlsplit
+
         endpoint = sts["endpoint"]
         if "://" not in endpoint:
             endpoint = f"https://{endpoint}"
-        return f"{endpoint}/{bucket}/{object_key}" + (f"?{query}" if query else "")
+        parsed = urlsplit(endpoint)
+        host = parsed.netloc
+        if not host.startswith(bucket + "."):
+            host = f"{bucket}.{host}"
+        return f"{parsed.scheme}://{host}/{object_key}" + (f"?{query}" if query else "")
 
     def _headers(
         self,
@@ -125,15 +134,17 @@ class OssUploader:
         sts: Dict[str, Any],
         bucket: str,
         object_key: str,
-        data: bytes,
+        data,
         callback: Dict[str, str],
         content_type: str = "application/octet-stream",
+        content_length: Optional[int] = None,
     ) -> Dict[str, Any]:
         """PutObject 直传并携带回调。
 
         callback: {"callback": <json str>, "callback_var": <json str>}，
         需 base64 标准编码后放入 x-oss-callback / x-oss-callback-var 头。
-        响应体是 OSS 转发的 115 服务端回调结果（JSON）。
+        data 可为 bytes 或二进制文件流；传文件流时应同时给 content_length，
+        避免整文件读入内存。响应体是 OSS 转发的 115 服务端回调结果（JSON）。
         """
         import requests as _rq
 
@@ -145,9 +156,17 @@ class OssUploader:
                 callback["callback_var"].encode("utf-8")
             ).decode("ascii"),
         }
+        if content_length is not None:
+            extra["Content-Length"] = str(content_length)
+        is_stream = hasattr(data, "read")
         attempt = 0
         current = sts
         while True:
+            if is_stream:
+                try:
+                    data.seek(0)
+                except (OSError, ValueError):
+                    pass
             headers = self._headers(
                 current, "PUT", bucket, object_key,
                 content_type=content_type, extra_headers=extra,
@@ -177,7 +196,12 @@ class OssUploader:
         part_size: int,
         progress=None,
     ) -> Dict[str, Any]:
-        """分片上传：init -> parts -> complete(带回调)。返回 115 回调结果。
+        """OSS 原生分片上传（勿用于 115 入库上传）。
+
+        实测 115 回调 completeupload.php 校验 OSS 侧整文件 SHA1，而 OSS 分片合并
+        不产生 x-oss-hash-sha1（PutObject 才有），带 115 回调必返回 code=10002
+        「校验文件失败」。高层上传与 backup 一律走流式 put_object；本方法仅保留
+        给不带 115 回调的底层 OSS 分片用途。
 
         :param part_size: 分片大小（字节）
         :param progress: 进度回调 progress(uploaded_bytes, total_bytes)
@@ -282,11 +306,12 @@ class OssUploader:
             headers = self._headers(
                 current, "POST", bucket, object_key,
                 sub_resources={"uploadId": upload_id}, extra_headers=extra,
+                content_type="application/xml",
             )
             resp = _rq.post(
                 self._url(current, bucket, object_key, f"uploadId={upload_id}"),
                 data=body.encode("utf-8"),
-                headers={**headers, "Content-Type": "application/xml"},
+                headers=headers,
                 timeout=600,
             )
             if resp.status_code == 200:
@@ -323,12 +348,21 @@ class OssUploader:
 
     @staticmethod
     def _parse_callback_result(resp) -> Dict[str, Any]:
-        """200 响应体是 115 服务端回调返回的 JSON。"""
+        """200 响应体是 115 服务端回调返回的 JSON。
+
+        115 成功回调把 pick_code/file_id 放在嵌套 data 内；这里提升到顶层，
+        方便 CLI 与 backup 直接读取，同时保留原 data 字段与顶层 state。
+        """
         text = (resp.text or "").strip()
         try:
-            return _rq_json(text)
+            obj = _rq_json(text)
         except ValueError:
             raise UploadError(f"回调结果解析失败: {text[:200]}")
+        if isinstance(obj, dict) and isinstance(obj.get("data"), dict):
+            for k, v in obj["data"].items():
+                if obj.get(k) is None and v is not None:
+                    obj[k] = v
+        return obj
 
     @staticmethod
     def _oss_error(resp, action: str) -> UploadError:

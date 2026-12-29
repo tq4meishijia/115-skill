@@ -40,10 +40,10 @@
 
 | 步骤 | 方法 | 接口 | 说明 |
 |---|---|---|---|
-| 初始化/秒传判定 | POST | `/open/upload/init` | target=U_1_<目录ID>、fileid(整文件SHA1大写)、preid(前128KB SHA1大写)；status=2 秒传；6/7/8 二次校验（sign_check 区间 SHA1 → sign_val 重发）；其他需真实上传 |
+| 初始化/秒传判定 | POST | `/open/upload/init` | target=U_1_<目录ID>、fileid(整文件SHA1大写)、preid(前128KB SHA1大写)；status=2 秒传；6/7/8 且**同时**带 sign_check/sign_key 时二次校验（区间 SHA1 → sign_val 重发）；其他需真实上传；**若 status=8/code=702 且 sign_check/sign_key/bucket/object 均为空，是服务端拒绝直传，须走打包兜底（见 `backup-troubleshooting.md` P-01）** |
 | 获取上传凭证 | GET | `/open/upload/get_token` | 阿里云 OSS STS（endpoint/AK/SK/SecurityToken） |
-| OSS 直传 | PUT/POST | 阿里云 OSS | 小文件 PutObject；大文件 initiate→part→complete；callback/callback_var base64 后放 x-oss-callback* 头；STS 过期(403 SecurityTokenExpired)重取凭证续传（分片保留 UploadId）；回调结果即最终响应 |
-| 断点续传查询 | POST | `/open/upload/resume` | file_size、target、fileid → bucket/object/callback |
+| OSS 直传 | PUT | 阿里云 OSS | **统一流式 PutObject**（带 Content-Length，文件流直传不整读入内存；OSS PutObject 上限 5 GiB）。OSS 分片合并对象无 `x-oss-hash-sha1`，115 回调必报 `code=10002`，不再用于入库（见 P-39）。callback/callback_var 为 init 返回的 JSON 字符串，base64 后放 x-oss-callback* 头；STS 过期(403 SecurityTokenExpired)重取凭证重试；回调 JSON 嵌套 data 的 `file_id`/`pick_code` 已提升至顶层返回 |
+| 断点续传查询 | POST | `/open/upload/resume` | file_size、target、fileid → bucket/object/callback；随后以 PutObject 整文件重传（非字节级续传） |
 
 ## 5. 回收站（api/recycle.py）
 
@@ -83,18 +83,18 @@
 
 > 全部 `/open/` 请求经 `backup.governor.Governor` 唯一网关并计入 `N_api`，
 > 合计 **≤ 1 QPS**（官方未公开 QPS 数值，2 QPS 仅为用户设定的工程假设）。
-> 详见 `references/backup-design.md` / `backup-throttle.md`。
+> 详见 `references/backup-design.md` / `backup-throttle.md` / `backup-troubleshooting.md`。
 
 | 端点 | 用途 | 计入 1 QPS 预算 | 备注 |
 |---|---|---|---|
-| `POST /open/upload/init` | 秒传判定 / 二次校验 | **是** | `status=2` 秒传（1 次 API、0 字节传输）；`6/7/8` 为二次校验非频控码 |
+| `POST /open/upload/init` | 秒传判定 / 二次校验 | **是** | `status=2` 秒传（1 次 API、0 字节传输）；`6/7/8` 为二次校验非频控码；缺校验参数且无上传凭证时见 P-01 |
 | `GET /open/upload/get_token` | 取 OSS STS 凭证 | **是** | 仅秒传未命中时才调用 |
 | `POST /open/upload/resume` | 大文件断点续传查询 | **是** | 按 SHA1 查询既有对象 |
 | `GET /open/ufile/files` | 每轮实时分页拉远端清单 | **是** | `limit/offset`，`page_size=200`；建 SHA1 / 名称双索引 |
 | `POST /open/folder/add` | 逐级创建目标目录 | **是** | 云端永不删 |
-| `POST /open/folder/get_info` | 按路径解析目录 ID | **是** | 不存在返回空数组 → `ObjectNotFoundError` |
+| `POST /open/folder/get_info` | 按路径解析目录 ID | **是** | 不存在可能返回空数组 → `ObjectNotFoundError`，也可能返回业务错误 → `APIError`；需三层兜底（见 `backup-troubleshooting.md` P-05） |
 | `GET /open/user/info` | 频控恢复的单发探测 | **是** | 0.5 QPS / 2000 ms 单发；探测也守 G1 |
-| 阿里云 OSS `PutObject` / 分片 | 真实字节传输 | **否** | 不经 `proapi.115.com`，不占 115 QPS（并发 2） |
+| 阿里云 OSS `PutObject`（流式） | 真实字节传输 | **否** | 不经 `proapi.115.com`，不占 115 QPS（并发由 `oss_upload_concurrency` 控制） |
 | 本地 SHA1 / tar 构建 | 本地 CPU/IO | **否** | 0 API（并发 2） |
 
 **频控判据**：HTTP 429 之外，业务码 `770004`（访问频率过高）/ `406`（已达到当前访问上限）

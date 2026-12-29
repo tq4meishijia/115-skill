@@ -38,6 +38,28 @@ def _load_settings(args) -> Any:
     return s
 
 
+def _experience_preflight(settings) -> Dict[str, Any]:
+    """每轮开始时沉淀上一轮执行经验，并给出本轮适用提示。
+
+    **兼容铁律**：整段 try/except 包裹，任何异常只告警；不写备份状态、
+    不发 API 请求、不改变 ``cmd_run`` 的任何退出码与上传/限速行为。
+    """
+    try:
+        from . import experience as ex
+        out = ex.preflight(origin="pan115-backup",
+                           last_run_path=settings.last_run_path, limit=5)
+        d = out.get("distilled", {})
+        if d.get("new_experiences") or d.get("new_occurrences"):
+            _eprint(f"经验沉淀：新增 {d.get('new_experiences', 0)} 条经验 / "
+                    f"{d.get('new_occurrences', 0)} 条复现记录")
+        if out.get("brief", {}).get("advisories"):
+            _eprint(ex.format_brief_text(out["brief"]))
+        return out
+    except Exception as e:  # noqa: BLE001 - 经验沉淀不得影响备份主链路
+        _eprint(f"经验沉淀跳过（不影响备份）：{type(e).__name__}: {e}")
+        return {}
+
+
 def _build_client():
     """构造现有门面；强制 PAN115_RATE_LIMIT=1 生效（G1 判据）。"""
     os.environ["PAN115_RATE_LIMIT"] = "1"
@@ -61,6 +83,8 @@ def cmd_run(args) -> int:
         return EXIT_PARTIAL
 
     reporter = Reporter(settings, run_id=uuid.uuid4().hex[:12])
+    # 经验沉淀：先消化上一轮，再带着适用提示进入本轮（失败不影响任何后续步骤）
+    _experience_preflight(settings)
     try:
         state = StateStore(settings, logger=lambda ev, **kw: reporter.log(ev, **kw))
         state.load()
@@ -250,6 +274,77 @@ def cmd_doctor(args) -> int:
     return EXIT_OK if out["ok"] else EXIT_PARTIAL
 
 
+def cmd_experience(args) -> int:
+    """经验台账：list / show / brief / distill / verify（离线、只追加）。"""
+    from . import experience as ex
+    xp = getattr(args, "xp_action", "list") or "list"
+    store = getattr(args, "store_dir", "") or None
+    skill = getattr(args, "skill_root", "") or None
+    origin = getattr(args, "origin", "") or None
+    try:
+        p = ex.paths(store, skill)
+        if xp == "list":
+            entries = ex.load_entries(p)
+            occs = ex.load_occurrences(p)
+            counts: Dict[str, int] = {}
+            for o in occs:
+                eid = str(o.get("experience_id") or "")
+                if eid:
+                    counts[eid] = counts.get(eid, 0) + int(o.get("count") or 0)
+            rows = [{
+                "id": e.get("id"), "title": e.get("title"),
+                "category": e.get("category"), "error_signature": e.get("error_signature"),
+                "cause_status": e.get("cause_status"),
+                "solution_verified": e.get("solution_verified"),
+                "occurrences": counts.get(str(e.get("id")), 0),
+                "refs": e.get("refs") or [], "first_run_id": e.get("first_run_id"),
+            } for e in entries]
+            print(json.dumps({"total": len(rows), "entries": rows},
+                             ensure_ascii=False, indent=2))
+            return EXIT_OK
+        if xp == "show":
+            target = getattr(args, "xp_id", "") or ""
+            entry = next((e for e in ex.load_entries(p) if e.get("id") == target), None)
+            if entry is None:
+                _eprint(f"未找到经验条目：{target}")
+                return EXIT_PARTIAL
+            occs = [o for o in ex.load_occurrences(p)
+                    if o.get("experience_id") == target]
+            print(json.dumps({"entry": entry, "occurrences": occs},
+                             ensure_ascii=False, indent=2))
+            return EXIT_OK
+        if xp == "brief":
+            b = ex.brief(store_dir=store, skill_root=skill, origin=origin,
+                         limit=int(getattr(args, "limit", 20) or 20))
+            print(json.dumps(b, ensure_ascii=False, indent=2))
+            return EXIT_OK
+        if xp == "distill":
+            state_dir = getattr(args, "state_dir", "") or ""
+            if state_dir:
+                out = ex.preflight(origin=origin or "snapshot-backup",
+                                   state_dir=state_dir, store_dir=store,
+                                   skill_root=skill, limit=5)
+            else:
+                s = _load_settings(args)
+                out = ex.preflight(origin=origin or "pan115-backup",
+                                   last_run_path=s.last_run_path, store_dir=store,
+                                   skill_root=skill, limit=5)
+            print(json.dumps(out["distilled"], ensure_ascii=False, indent=2))
+            return EXIT_OK
+        if xp == "verify":
+            v = ex.verify(store_dir=store, skill_root=skill)
+            print(json.dumps(v, ensure_ascii=False, indent=2))
+            return EXIT_OK if v["ok"] else EXIT_PARTIAL
+        _eprint(f"未知经验子命令：{xp}")
+        return EXIT_PARTIAL
+    except (ConfigError, OSError, ValueError, RuntimeError) as e:
+        _eprint(f"经验台账操作失败：{type(e).__name__}: {e}")
+        return EXIT_PARTIAL
+    except Exception as e:  # noqa: BLE001 - D7 兜底
+        _eprint(f"经验台账操作异常：{type(e).__name__}: {e}")
+        return EXIT_PARTIAL
+
+
 def cmd_selftest(args) -> int:
     from .selftest import run_all
     return EXIT_OK if run_all(verbose=not getattr(args, "quiet", False)) else EXIT_PARTIAL
@@ -267,6 +362,8 @@ def dispatch(args) -> int:
             return cmd_doctor(args)
         if action == "selftest":
             return cmd_selftest(args)
+        if action == "experience":
+            return cmd_experience(args)
         _eprint(f"未知 backup 子命令：{action}")
         return EXIT_PARTIAL
     except Exception as e:  # noqa: BLE001 - D7 兜底

@@ -1,9 +1,9 @@
 """上传单元编排：复用 api/upload.py 原语 + oss.py，OSS 直传不经 115 网关。
 
 - init（秒传判定）-> 6/7/8 二次校验 -> status=2 秒传（0 字节传输）
-  -> 否则 get_token + OSS 直传（小文件 PutObject / 大文件 20MiB 分片）
+  -> 否则 get_token + OSS 流式 PutObject 直传（115 分片回调必报 code=10002，不走分片）
 - 404 同路径重名：版本化改名重排一次（确定性错误，不走退避）
-- 大文件中断：/open/upload/resume 配合 OSS 分片续传
+- 失败重传：下轮重新扫描上传（PutObject 为整文件单请求）
 - OSS 传输与本地哈希使用有界线程池，**不产生 /open/ 请求**
 
 ``ponytail:`` 不重写秒传/签名逻辑，直接复用 UploadAPI 的底层方法与
@@ -80,14 +80,8 @@ class Uploader:
         if not bucket or not obj:
             raise UnitFailed(f"init 缺 bucket/object：{unit.unit_id}")
         sts = self.api.get_token()
-        part = int(self.s.upload_part_size)
-        if unit.size <= part:
-            with open(_win_long_path(unit.local_path), "rb") as f:
-                data = f.read()
-            result = self.oss.put_object(sts, bucket, obj, data, cb)
-        else:
-            result = self.oss.multipart_upload(
-                sts, bucket, obj, _win_long_path(unit.local_path), cb, part)
+        with open(_win_long_path(unit.local_path), "rb") as f:
+            result = self.oss.put_object(sts, bucket, obj, f, cb, content_length=unit.size)
         if isinstance(result, dict) and result.get("state") in (False, 0, "0"):
             raise UnitFailed(f"上传回调失败：{unit.unit_id} {result}")
         return result if isinstance(result, dict) else {"state": True}

@@ -73,3 +73,19 @@ def test_client_retry_on_5xx():
 
 def test_client_auth_refresh_failure():
     st.test_client_auth_refresh_failure()
+
+
+def test_oss_url_and_canonical_vector():
+    st.test_oss_url_and_canonical_vector()
+
+
+def test_upload_large_uses_streaming_put():
+    st.test_upload_large_uses_streaming_put()
+
+
+def test_callback_nested_data_lifted():
+    st.test_callback_nested_data_lifted()
+
+
+def test_resolve_msys_git_root():
+    st.test_resolve_msys_git_root()

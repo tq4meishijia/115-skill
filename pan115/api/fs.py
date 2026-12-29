@@ -259,7 +259,17 @@ class FsAPI:
 
         优先走 folder_info_by_path 单请求；失败时逐级回退目录遍历。
         """
-        path = "/" + (path or "").strip("/")
+        raw = (path or "").strip()
+        # Git Bash / MSYS 会把参数 "/" 改写成 Git 安装根目录（如 .../PortableGit/ 或 C:/Program Files/Git/），
+        # 仅在该目录确为本地 Git 安装根（存在 bash.exe）时还原为云端根目录，避免误报 430004。
+        if len(raw) >= 4 and raw[0].isalpha() and raw[1:3] in (":/", ":\\"):
+            norm = raw.replace("\\", "/").rstrip("/").lower()
+            if (norm.endswith("/portablegit") or norm.endswith("/git")) and (
+                os.path.isfile(os.path.join(raw, "bin", "bash.exe"))
+                or os.path.isfile(os.path.join(raw, "git-bash.exe"))
+            ):
+                return "0"
+        path = "/" + (raw or "").strip("/")
         if path == "/":
             return "0"
         try:
